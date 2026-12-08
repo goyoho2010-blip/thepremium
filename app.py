@@ -15,6 +15,10 @@ from reportlab.lib.colors import HexColor
 from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from template_omr import read_omr
+try:
+ import g12_navi
+except Exception as _g12_import_error:
+ g12_navi=None
 
 ROOT=Path(__file__).resolve().parent
 REFERENCE_ZIP=ROOT/'reference'/'november-answers.zip'
@@ -939,6 +943,115 @@ def preview_roster_excel_auto(db, content):
   return roster,log,errors,'11월신규명부', '기존 학생 매칭·갱신 및 신규 응시자 추가'
  raise ValueError('명부 시트를 찾지 못했습니다. 「전체응시자명부」 또는 「11월신규명부」 시트가 있는 파일을 업로드하십시오. 원본 3~10월 성적 엑셀은 위쪽 「성적 엑셀 검증 및 학생 이력 갱신」에서 등록하십시오.')
 
+def g12_section(db,test_mode=False):
+ """고1·고2 11월 누적 성적표 — 학생 선택 → 전국 누적 등수·백분위·표점·등급 → 대학 매칭 → A4 PDF."""
+ if g12_navi is None:
+  st.error('고1·고2 누적자료 모듈(g12_navi.py)이나 reference/g1_cumulative.json·g2_cumulative.json·univ_benchmarks_2027.json 이 저장소에 없습니다. 같은 경로로 함께 올려 주십시오.')
+  st.stop()
+ st.subheader('고1·고2 11월 누적 성적표 · 대학 매칭')
+ st.caption('대성학력개발연구소 결과분석자료의 공개 변환표(고1 7,103명 · 고2 6,820명)로 전국 추정 석차·상위 누적%·백분위·표준점수·등급을 계산하고, 2027 지원참고표의 대학·학과 백분위 컷과 비교해 지원 가능 대학·학과를 보여 줍니다. 영어·한국사는 절대평가 급간 기준입니다.')
+ st.warning('학생 성적 파일은 이 화면에서만 메모리로 읽습니다. 서버 파일·GitHub 저장소에 저장하지 않으므로 새로고침하면 다시 올려야 합니다. 전국 석차·지원 가능 대학은 상담용 추정치이며 합격을 보장하지 않습니다.')
+ up=st.file_uploader('성적처리 결과 엑셀 (.xlsx) — 「고1 성적표」「고2 성적표」「고1 수학 성적표」「고2 수학 성적표」 시트',type=['xlsx'],key='g12_upload')
+ if up is not None:
+  import hashlib
+  sig=hashlib.sha256(up.getvalue()).hexdigest()
+  if st.session_state.get('g12_sig')!=sig:
+   students,notes=g12_navi.parse_result_workbook(up.getvalue())
+   st.session_state.g12_students=students
+   st.session_state.g12_notes=notes
+   st.session_state.g12_source=up.name
+   st.session_state.g12_sig=sig
+   st.session_state.pop('g12_zip',None)
+ students=st.session_state.get('g12_students') or []
+ if not students:
+  st.info('아직 성적 엑셀이 없습니다. 위에서 성적처리 결과 엑셀을 올리거나, 아래 버튼으로 가상 학생 샘플을 먼저 확인해 보십시오.')
+  if st.button('가상 학생 샘플로 화면 확인'):
+   st.session_state.g12_students=g12_navi.demo_students()
+   st.session_state.g12_source='가상 샘플(실제 학생 아님)'
+   st.session_state.g12_notes=[]
+   st.rerun()
+  st.stop()
+ st.caption(f"자료: {st.session_state.get('g12_source','')} · 학생 {len(students)}명")
+ for note in (st.session_state.get('g12_notes') or [])[:8]:st.caption('· '+note)
+ grades=[g for g in ['고1','고2'] if any(s['grade']==g for s in students)]
+ grade=st.radio('학년',grades,horizontal=True,key='g12_grade')
+ pool=[s for s in students if s['grade']==grade]
+ labels=[f"{s.get('exam_no') or '-'} | {s['name']}" for s in pool]
+ pick=st.selectbox('학생 이름 선택',range(len(pool)),format_func=lambda i:labels[i],key='g12_student')
+ stu=copy.deepcopy(pool[pick])
+ # 국어·수학만 판독된 경우를 위해 나머지 과목 원점수를 직접 넣을 수 있게 한다(세션에만 유지).
+ extra_key=f"{stu['grade']}|{stu.get('exam_no') or stu['name']}"
+ all_extra=st.session_state.setdefault('g12_extra',{})
+ extra=all_extra.setdefault(extra_key,{})
+ with st.expander('국어·수학 외 과목 원점수 직접 입력 (선택) — 통합사회·통합과학·영어·한국사'):
+  st.caption('0은 미입력입니다. 입력한 값은 이 화면과 PDF에만 반영되고 저장되지 않습니다. 통합사회·통합과학을 넣으면 대학 매칭 백분위가 국·수·탐 평균으로 계산됩니다.')
+  ecols=st.columns(4)
+  for col,sub in zip(ecols,['통합사회','통합과학','영어','한국사']):
+   with col:
+    val=st.number_input(sub,min_value=0,max_value=100,value=int(extra.get(sub) or 0),step=1,key=f'g12x_{extra_key}_{sub}')
+   if val:extra[sub]=val
+   else:extra.pop(sub,None)
+ for sub,val in extra.items():stu['raw'][sub]=val
+ rows=g12_navi.report_rows(stu)
+ comb=g12_navi.combine(stu)
+ m1,m2,m3,m4=st.columns(4)
+ m1.metric('국·수 합산 표준점수',comb['std_sum'] if comb['std_sum'] is not None else '-')
+ m2.metric('백분위 평균',comb['pct_avg'] if comb['pct_avg'] is not None else '-')
+ m3.metric('전국 추정 상위',f"{comb['top_pct']}%" if comb['top_pct'] is not None else '-')
+ m4.metric('반영 과목','·'.join(comb['subjects_used']) or '없음')
+ table=[]
+ for r in rows:
+  table.append({'영역':r['subject'],'원점수':r['raw'],'표준점수':r['std'],'백분위':r['pct'],'등급':r['grade'],
+   '학원 석차':r.get('local_rank'),'전국 추정 석차':None if r['rank'] is None else int(r['rank']),
+   '상위 누적%':r['top_pct'],'응시인원':r['participants'],'비고':r['note']})
+ st.dataframe(table,hide_index=True,use_container_width=True)
+ st.caption('표준점수·백분위·등급은 공개 변환표 값이고, 표에 없는 원점수는 인접 값 보간(비고 표시)입니다. 전국 추정 석차는 등급컷 누적인원 보간, 상위 누적%는 영역 응시인원 대비 비율입니다.')
+ st.divider()
+ st.subheader('기준 지원 가능 대학·학과 (백분위 기준)')
+ c1,c2=st.columns([1,1.4])
+ field=c1.radio('계열',['전체','인문','자연'],horizontal=True,key='g12_field')
+ univ=c2.selectbox('대학',['전체']+g12_navi.universities(),key='g12_univ')
+ res=g12_navi.match_universities(stu,field,univ)
+ if res['base_pct'] is None:
+  st.warning('국어·수학 성적이 없어 대학 매칭을 계산할 수 없습니다.')
+ else:
+  st.caption(f"내 백분위 평균 {res['base_pct']} ({'·'.join(res['subjects_used'])}) · 계열 {field} · 판정은 컷보다 +3p 이상 안정, +0.7p 이상 적정, 그 아래 상향입니다."
+             + (f" · {res['note']}" if res['note'] else ''))
+  tabs=st.tabs([f"안정 {res['counts']['안정']:,}",f"적정 {res['counts']['적정']:,}",f"상향 {res['counts']['상향']:,}"])
+  for tab,band in zip(tabs,['안정','적정','상향']):
+   with tab:
+    data=[{'판정':r['band'],'대학':r['university'],'모집단위':r['major'],'계열':r['field'],'지역':r['region'],
+      '기준 백분위':r['cut_pct'],'내 백분위':r['my_pct'],'차이':r['gap'],'2개년 합격자 평균':r['hist_pct']}
+      for r in res['rows'] if r['band']==band][:300]
+    if data:st.dataframe(data,hide_index=True,use_container_width=True)
+    else:st.caption('해당 구간 모집단위가 없습니다.')
+  st.caption('가까운 컷부터 정렬했습니다. 기준 백분위는 2027 지원참고표의 백분위 컷(300점 합÷3)이고, 2개년 합격자 평균은 2024·2025 배치표의 같은 대학·모집단위 평균 백분위(자료가 있을 때만)입니다.')
+ logo=(db.get('logos') or {}).get('횡성인재육성관')
+ try:
+  pdf=g12_navi.render_pdf(stu,res,logo=logo)
+  st.download_button('이 학생 A4 PDF 저장 · 인쇄',pdf,file_name=f"thepremium-2026-11-{stu['grade']}-{stu['name']}.pdf",mime='application/pdf',type='primary')
+  st.caption('PDF에는 영역별 누적 성적, 국·수 합산, 지원 가능 대학·학과(안정·적정·상향 각 4곳)와 상담 메모란이 들어갑니다. 내려받은 뒤 PDF 뷰어에서 Ctrl+P로 인쇄하십시오.')
+ except Exception as exc:
+  st.error(f'PDF 생성 실패: {exc}')
+ with st.expander(f'{grade} 전체 성적표 PDF 묶음(ZIP)'):
+  st.caption('현재 계열·대학 선택을 그대로 적용해 학년 전체를 한 파일로 묶습니다. 학생 수가 많으면 1~2분 걸릴 수 있습니다.')
+  if st.button(f'{grade} 전체 {len(pool)}명 PDF 생성'):
+   z=io.BytesIO()
+   made=0
+   with zipfile.ZipFile(z,'w',zipfile.ZIP_DEFLATED) as archive:
+    for s in pool:
+     one=copy.deepcopy(s)
+     for sub,val in (all_extra.get(f"{s['grade']}|{s.get('exam_no') or s['name']}",{}) or {}).items():one['raw'][sub]=val
+     try:
+      archive.writestr(f"{one['grade']}_{one.get('exam_no') or ''}_{one['name']}.pdf",g12_navi.render_pdf(one,g12_navi.match_universities(one,field),logo=logo))
+      made+=1
+     except Exception:
+      continue
+   st.session_state.g12_zip=z.getvalue()
+   st.success(f'{made}명 PDF를 묶었습니다.')
+  if st.session_state.get('g12_zip'):
+   st.download_button('학생별 PDF ZIP 저장',st.session_state.g12_zip,file_name=f"thepremium-2026-11-{grade}-reports.zip",mime='application/zip')
+
 st.set_page_config(page_title='11월 더프 | 성적처리 NAVI',page_icon='📊',layout='wide')
 # 배포된 앱은 비밀번호가 없으면 학생 개인정보 접근을 차단합니다.
 try:
@@ -986,7 +1099,7 @@ if test_mode:
  st.error('🧪 테스트 모드 — 샘플 OMR을 판독하고 PDF까지 확인할 수 있으나, 실제 11월 성적에는 반영되지 않습니다. 결과는 세션 종료 시 사라집니다.')
 else:
  st.info('실제 운영 모드 — 확정된 답안과 정답, 성적을 운영 데이터에 저장합니다.')
-st.caption('Streamlit Cloud 배포판 · 2026년 11월 고3 · OMR 판독 / 검수 / 3개년 수능 기준 추정등급 / 월별 변화 / PDF 인쇄 및 파일 저장')
+st.caption('Streamlit Cloud 배포판 · 2026년 11월 더프 · 고3 OMR 판독/검수/3개년 수능 기준 추정등급/월별 변화 · 고1·고2 누적 성적표·대학 매칭 / PDF 인쇄 및 파일 저장')
 st.warning('11월 전국 공동 채점 결과가 아닙니다. 2024~2026학년도 수능 원점수 참고 등급컷으로 비교한 비공식 추정 성적이며 시험 난이도 차이는 보정하지 않습니다. 일부 등급컷 미확인 과목은 등급이 공란으로 표시됩니다.')
 page=st.sidebar.radio('메뉴',['11월 정답·배점','학생 명부','OMR 판독·검수','엑셀 답안수정','학생 성적표','일괄 인쇄·저장','설정·로고·백업'])
 if st.sidebar.button('현재 수정사항 저장',use_container_width=True):
@@ -1554,38 +1667,42 @@ elif page=='엑셀 답안수정':
  st.warning('운영 데이터는 Streamlit 서버 재시작 시 사라질 수 있으니 적용 후 「설정·로고·백업」에서 JSON 백업을 반드시 내려받으십시오. 학생정보가 담긴 엑셀을 공개 GitHub에 올리지 마십시오.')
 
 elif page=='학생 성적표':
- if not db['roster']:st.warning('학생 명부 메뉴에서 수정 엑셀을 먼저 업로드하십시오.');st.stop()
- st.subheader('성적표 조회 · 인쇄')
- opts=[f"{x['student_number']} | {x['name']}" for x in db['roster']]
- i=st.selectbox('학생 선택',range(len(opts)),format_func=lambda x:opts[x]);stu=db['roster'][i];uid=stu['id']
- rows=[]
- for sub in CATS:
-  r=scored(db,uid,sub);rows.append({'영역':sub,'선택과목':r.get('choice'),'11월 원점수':r.get('score'),'11월 잠정등급':r.get('grade'),'검수':r.get('review')})
- st.dataframe(rows,hide_index=True,use_container_width=True)
- st.caption('11월 추정등급은 2024~2026학년도 수능 원점수컷으로 산정한 각 연도 등급의 중앙값입니다. 공식 수능등급이 아닙니다.')
- annual_rows=[]
- for sub in CATS:
-  result=scored(db,uid,sub)
-  if result.get('score') is not None:
-   detail=three_year_grade_details(sub,result.get('choice'),result['score'],db)
-   annual_rows.append({'영역':sub,'11월원점수':result['score'],'2024 수능참고등급':detail['annual'].get('2024'),'2025 수능참고등급':detail['annual'].get('2025'),'2026 수능참고등급':detail['annual'].get('2026'),'3개년중앙등급':detail['grade'],'산출상태':detail['reason']})
- if annual_rows:
-  st.subheader('11월 원점수와 3개년 수능 등급 비교')
-  st.dataframe(annual_rows,hide_index=True,use_container_width=True)
- st.subheader('대성THE프리미엄모의고사 응시 월별 등급 변화')
- history=[]
- for month in MONTHS:
-  row={'월':month}
+ report_track=st.radio('성적표 종류',['고3 · 11월 OMR (기존)','고1·고2 · 11월 누적자료'],horizontal=True,key='report_track')
+ if report_track.startswith('고1'):
+  g12_section(db,test_mode=test_mode)
+ else:
+  if not db['roster']:st.warning('학생 명부 메뉴에서 수정 엑셀을 먼저 업로드하십시오.');st.stop()
+  st.subheader('성적표 조회 · 인쇄')
+  opts=[f"{x['student_number']} | {x['name']}" for x in db['roster']]
+  i=st.selectbox('학생 선택',range(len(opts)),format_func=lambda x:opts[x]);stu=db['roster'][i];uid=stu['id']
+  rows=[]
   for sub in CATS:
-   r=combined(db,uid,month,sub) or {};row[sub]=r.get('grade')
-  history.append(row)
- st.dataframe(history,hide_index=True,use_container_width=True)
- # native chart uses numerical missing values
- st.line_chart({sub:[r[sub] for r in history] for sub in ['국어','수학','영어','탐구1','탐구2']},height=260)
- show_ans=st.checkbox('성적표에 교과별 답안/정오답 추가 페이지 포함',value=True)
- b=render_pdf(db,uid,show_ans,test_mode=test_mode)
- st.download_button('학생별 A4 PDF 저장 · 인쇄',b,file_name=f"thepremium-{'TEST-' if test_mode else ''}{stu['name']}.pdf",mime='application/pdf',type='primary')
- st.caption('PDF를 다운로드한 뒤 PDF 뷰어에서 Ctrl+P로 바로 인쇄하실 수 있습니다.')
+   r=scored(db,uid,sub);rows.append({'영역':sub,'선택과목':r.get('choice'),'11월 원점수':r.get('score'),'11월 잠정등급':r.get('grade'),'검수':r.get('review')})
+  st.dataframe(rows,hide_index=True,use_container_width=True)
+  st.caption('11월 추정등급은 2024~2026학년도 수능 원점수컷으로 산정한 각 연도 등급의 중앙값입니다. 공식 수능등급이 아닙니다.')
+  annual_rows=[]
+  for sub in CATS:
+   result=scored(db,uid,sub)
+   if result.get('score') is not None:
+    detail=three_year_grade_details(sub,result.get('choice'),result['score'],db)
+    annual_rows.append({'영역':sub,'11월원점수':result['score'],'2024 수능참고등급':detail['annual'].get('2024'),'2025 수능참고등급':detail['annual'].get('2025'),'2026 수능참고등급':detail['annual'].get('2026'),'3개년중앙등급':detail['grade'],'산출상태':detail['reason']})
+  if annual_rows:
+   st.subheader('11월 원점수와 3개년 수능 등급 비교')
+   st.dataframe(annual_rows,hide_index=True,use_container_width=True)
+  st.subheader('대성THE프리미엄모의고사 응시 월별 등급 변화')
+  history=[]
+  for month in MONTHS:
+   row={'월':month}
+   for sub in CATS:
+    r=combined(db,uid,month,sub) or {};row[sub]=r.get('grade')
+   history.append(row)
+  st.dataframe(history,hide_index=True,use_container_width=True)
+  # native chart uses numerical missing values
+  st.line_chart({sub:[r[sub] for r in history] for sub in ['국어','수학','영어','탐구1','탐구2']},height=260)
+  show_ans=st.checkbox('성적표에 교과별 답안/정오답 추가 페이지 포함',value=True)
+  b=render_pdf(db,uid,show_ans,test_mode=test_mode)
+  st.download_button('학생별 A4 PDF 저장 · 인쇄',b,file_name=f"thepremium-{'TEST-' if test_mode else ''}{stu['name']}.pdf",mime='application/pdf',type='primary')
+  st.caption('PDF를 다운로드한 뒤 PDF 뷰어에서 Ctrl+P로 바로 인쇄하실 수 있습니다.')
 
 elif page=='일괄 인쇄·저장':
  st.subheader('전체 성적표 및 엑셀 다운로드')
